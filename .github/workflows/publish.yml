@@ -1,0 +1,89 @@
+name: Publish Where’s the Sun, Seattle?
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-wheres-the-sun-seattle
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.ref == 'refs/heads/main' && github.repository == 'jwhubert91/wheres-the-sun-seattle'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Validate and stage the static app
+        run: |
+          mkdir "$RUNNER_TEMP/app"
+          for file in index.html styles.css app.js locations.js map.js weather.js; do
+            test -f "$file" && test ! -L "$file" || exit 1
+            test -s "$file"
+            if [[ "$file" == *.js ]]; then node --check -- "$file"; fi
+            cp -- "$file" "$RUNNER_TEMP/app/"
+          done
+
+      - name: Check out the website
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          repository: jwhubert91/james-hubert-dot-xyz
+          ref: main
+          path: website
+          ssh-key: ${{ secrets.SUN_SITE_DEPLOY_KEY }}
+          sparse-checkout: public/wheres-the-sun-seattle
+
+      - name: Publish only the Seattle app
+        working-directory: website
+        run: |
+          for attempt in 1 2 3; do
+            latest=$(git ls-remote --exit-code https://github.com/jwhubert91/wheres-the-sun-seattle.git refs/heads/main | cut -f1)
+            if [[ "$latest" != "$GITHUB_SHA" ]]; then
+              echo "Skipping a superseded revision."
+              exit 0
+            fi
+            target=public/wheres-the-sun-seattle
+            mkdir -p "$target"
+            rsync -a --delete "$RUNNER_TEMP/app/" "$target/"
+            git add -A -- "$target"
+            if git diff --cached --quiet; then
+              git push --dry-run origin HEAD:main
+              break
+            fi
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Publish Seattle sun finder from ${GITHUB_SHA:0:12}"
+            if git push origin HEAD:main; then break; fi
+            if [[ "$attempt" == 3 ]]; then exit 1; fi
+            # Another project may have published while this runner was working.
+            git fetch origin main
+            git reset --hard FETCH_HEAD
+          done
+          echo "VERIFY=true" >> "$GITHUB_ENV"
+
+      - name: Verify the live files
+        if: env.VERIFY == 'true'
+        run: |
+          base=https://jameshubert.xyz/wheres-the-sun-seattle/
+          for attempt in {1..30}; do
+            ok=true
+            for file in "$RUNNER_TEMP/app/"*; do
+              name=$(basename "$file")
+              if [[ "$name" == index.html ]]; then name=''; fi
+              if ! curl -fsSL --max-time 10 "$base$name" -o "$RUNNER_TEMP/live" ||
+                 ! cmp -s "$file" "$RUNNER_TEMP/live"; then
+                ok=false
+                break
+              fi
+            done
+            if [[ "$ok" == true ]]; then echo "Verified $base"; exit 0; fi
+            sleep 10
+          done
+          echo "::error::The live site does not match $file"
+          exit 1
