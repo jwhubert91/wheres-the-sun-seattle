@@ -1,17 +1,31 @@
 # Where's the sun, Seattle?
 
-A lightweight, live-weather webpage that finds the closest sunny place to Seattle right now — checking 70 destinations radiating outward from Puget Sound and the Olympic rain shadow to the Cascades, Eastern Washington, Oregon, California, the Southwest, and global daylight zones.
+One question, one answer: the closest sunny place to Seattle, right now or at any daylight hour through tomorrow.
 
-## Features
+The page shows the nearest place with sun, how far it is and how to get there, on a map where the land is overcast grey except for pools of light wherever the sun is out. Drag the sun along the slider to move through the day; the slider's track shows when Seattle itself clears up. Tap any dot on the map to see its sky.
 
-- **Live weather, zero API keys**: Batched real-time cloud cover, temperature, WMO sky condition, wind, sunrise/sunset, and 48-hour forecast via [Open-Meteo](https://open-meteo.com/).
-- **Rain shadow & pass-aware escapes**: Includes Sequim, Port Townsend, Whidbey Island, San Juan Islands, Cle Elum, Leavenworth, Ellensburg, Yakima, Wenatchee, Bend, and beyond — with drive, ferry, and flight time estimates plus Google Maps / Google Flights links.
-- **Right now & Tomorrow**: Finds clear sunny skies (≤ 25% clouds) right now, handles after-dark Seattle evenings gracefully, and lets you switch to **Tomorrow** to plan ahead.
-- **Interactive sun map**: Click any sunny or cloudy spot to inspect live skies and draw the route arc from Seattle.
+## How it works
+
+- **One weather request.** A single call to [Open-Meteo](https://open-meteo.com/) (no API key) fetches four hourly values for two days at all 42 places: cloud cover, weather code, day or night, and temperature. Open-Meteo counts that as roughly one call per place.
+- **Cached for 30 minutes.** The forecast is kept in `localStorage`, so reloading, moving the slider or coming back to the tab makes no new request until it is half an hour old.
+- **No map service.** The map is a small SVG outline (`map.js`) generated once from Natural Earth and US Census data. There is no map library and no tiles.
+- **What counts as sun.** Daytime, no rain, snow or fog, and a quarter of the sky or less in cloud. If nowhere qualifies, the closest "sunbreaks" (up to 65% cloud) are shown instead.
+
+Apart from the page's own files, a visit loads one web font and makes that one weather request.
+
+## Files
+
+| File | What it holds |
+| --- | --- |
+| `index.html`, `styles.css` | The page |
+| `app.js` | Picks the answer and draws it |
+| `weather.js` | The forecast request, its cache, and the rule for sun |
+| `locations.js` | The 42 places, with distance, direction and rough travel time from Seattle |
+| `map.js` | The map outline and the function that places a latitude and longitude on it |
 
 ## Running locally
 
-Because the app uses ES modules (`type="module"`), serve the folder with any static HTTP server:
+The app uses ES modules, so serve the folder with any static server:
 
 ```bash
 python3 -m http.server 8080

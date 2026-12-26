@@ -1,833 +1,363 @@
 /**
- * Where's the sun, Seattle? — UI & Map Controller
+ * Where's the sun, Seattle?
+ * One question, one answer: the nearest place with sun at the hour you pick.
  */
 
-import { SEATTLE_ORIGIN } from './locations.js';
-import {
-  buildDirectionsUrl,
-  evaluateLocations,
-  fetchAllWeather,
-  findNextSeattleSun,
-} from './weather.js';
+import { PLACES, directionsUrl } from './locations.js';
+import { BORDER_PATH, LAND_PATH, project } from './map.js';
+import { FRESH_FOR_MS, describe, getForecast, skyAt } from './weather.js';
+
+const $ = (id) => document.getElementById(id);
+const els = {
+  lead: $('lead'),
+  place: $('place'),
+  detail: $('detail'),
+  note: $('note'),
+  go: $('go'),
+  retry: $('retry'),
+  when: $('when'),
+  track: $('track'),
+  hour: $('hour'),
+  ticks: $('ticks'),
+  credit: $('credit'),
+  map: $('map'),
+  light: $('light'),
+  route: $('route'),
+  spots: $('spots'),
+  labels: $('labels'),
+  picked: $('picked'),
+  zoom: $('zoom'),
+};
+
+const TIME_ZONE = 'America/Los_Angeles';
+const hourText = new Intl.DateTimeFormat('en-US', { hour: 'numeric', timeZone: TIME_ZONE });
+const dateText = new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE });
+const clockText = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
+
+// Every place with its position on the map. `index` matches the forecast rows.
+const SPOTS = PLACES.map((place, index) => {
+  const [x, y] = project(place.lat, place.lon);
+  return { ...place, index, x, y };
+});
+const HOME = SPOTS[0];
+
+const [westX, northY] = project(50.3, -126.6);
+const [eastX, southY] = project(32.1, -110.4);
+const WHOLE_WEST = [westX, northY, eastX - westX, southY - northY];
+const AROUND_HOME = [HOME.x - 95, HOME.y - 85, 170, 170];
 
 const state = {
-  rawLocations: [],
-  evaluated: [],
-  mode: 'now', // 'now' | 'tomorrow'
-  tab: 'sunny', // 'sunny' | 'all'
-  driveableOnly: false,
-  selectedId: null,
-  winnerId: null,
-  lastUpdated: null,
+  forecast: null,
+  nowIndex: 0, // the forecast hour we are in
+  hours: [], // forecast hours on offer: daylight in Seattle, from now through tomorrow
+  position: 0, // where the slider sits in `hours`
+  picked: null, // id of a place tapped on the map
+  wide: false, // zoomed out to the whole West
+  frame: null, // the map's current viewBox
   loading: false,
 };
 
-// DOM references
-const els = {
-  seattleStatus: document.getElementById('seattle-status'),
-  heroCard: document.getElementById('hero-card'),
-  errorCard: document.getElementById('error-card'),
-  errorDetail: document.getElementById('error-detail'),
-  retryBtn: document.getElementById('retry-btn'),
-  refreshBtn: document.getElementById('refresh-btn'),
-  workspaceGrid: document.getElementById('workspace-grid'),
-  mapContainer: document.getElementById('sun-map'),
-  mapRouteLabel: document.getElementById('map-route-label'),
-  mapInspectCard: document.getElementById('map-inspect-card'),
-  fitWinnerBtn: document.getElementById('fit-winner-btn'),
-  locationsList: document.getElementById('locations-list'),
-  sunnyCount: document.getElementById('sunny-count'),
-  allCount: document.getElementById('all-count'),
-  driveableOnly: document.getElementById('driveable-only'),
-  updatedMeta: document.getElementById('updated-meta'),
-};
+/* ---------- Time ---------- */
 
-// Leaflet handles
-let map = null;
-let markersLayer = null;
-let routeLayer = null;
+function findHours() {
+  const { times, places } = state.forecast;
+  const chosen = state.position > 0 ? state.hours[state.position] : null;
+  const now = Date.now() / 1000;
 
-function escapeHtml(str) {
-  return String(str ?? '')
-    .replaceAll('&', '&amp;')
-    .replaceAll('<', '&lt;')
-    .replaceAll('>', '&gt;')
-    .replaceAll('"', '&quot;')
-    .replaceAll("'", '&#39;');
-}
+  let nowIndex = 0;
+  while (nowIndex + 1 < times.length && times[nowIndex + 1] <= now) nowIndex++;
 
-function getSkyIcon(tier) {
-  switch (tier) {
-    case 'sunny':
-      return '☀';
-    case 'partly':
-      return '⛅';
-    case 'night':
-      return '☾';
-    default:
-      return '☁';
+  const hours = [];
+  for (let i = nowIndex; i < times.length; i++) {
+    if (places[0].day[i] === 1) hours.push(i);
   }
+
+  state.nowIndex = nowIndex;
+  state.hours = hours.length ? hours : [nowIndex];
+  state.position = Math.max(0, state.hours.indexOf(chosen));
 }
 
-/**
- * Unwrap destination longitude relative to Seattle so Pacific routes
- * (e.g. Seattle -122° to Tokyo +139° or Sydney +151°) draw across the Pacific.
- */
-function unwrapLon(fromLon, toLon) {
-  let lon = toLon;
-  while (lon - fromLon > 180) lon -= 360;
-  while (lon - fromLon < -180) lon += 360;
-  return lon;
+const isTomorrow = (i) =>
+  dateText.format(state.forecast.times[i] * 1000) !== dateText.format(Date.now());
+
+function when(i) {
+  if (i === state.nowIndex) return 'right now';
+  const hour = hourText.format(state.forecast.times[i] * 1000);
+  return `${isTomorrow(i) ? 'tomorrow' : 'today'} at ${hour}`;
 }
 
-/**
- * Generate a smooth curved arc between two lat/lon points for Leaflet.
- */
-function buildCurvedArc(fromLat, fromLon, toLat, toLon, segments = 40) {
-  const endLon = unwrapLon(fromLon, toLon);
-  const dLat = toLat - fromLat;
-  const dLon = endLon - fromLon;
-  const dist = Math.hypot(dLat, dLon);
-  // Subtle perpendicular bulge proportional to distance
-  const bulge = Math.min(8, dist * 0.14);
-  const midLat = (fromLat + toLat) / 2 + (dLon >= 0 ? bulge * 0.35 : -bulge * 0.35);
-  const midLon = (fromLon + endLon) / 2;
+function renderSlider() {
+  const { hours } = state;
+  const last = hours.length - 1;
+  const seattle = state.forecast.places[0];
+  const colors = { sun: 'var(--sun)', breaks: 'var(--sun-pale)', cloud: 'var(--cloud)' };
 
-  const pts = [];
-  for (let i = 0; i <= segments; i++) {
-    const t = i / segments;
-    const inv = 1 - t;
-    const lat = inv * inv * fromLat + 2 * inv * t * midLat + t * t * toLat;
-    const lon = inv * inv * fromLon + 2 * inv * t * midLon + t * t * endLon;
-    pts.push([lat, lon]);
-  }
-  return { pts, endLon };
-}
+  els.hour.max = String(Math.max(1, last));
+  els.hour.value = String(state.position);
+  els.hour.disabled = last < 1;
 
-function initMap() {
-  if (map || typeof window.L === 'undefined') return;
-
-  map = window.L.map(els.mapContainer, {
-    center: [SEATTLE_ORIGIN.lat, SEATTLE_ORIGIN.lon],
-    zoom: 7,
-    zoomControl: true,
-    worldCopyJump: false,
+  // The track shows Seattle's own sky hour by hour, so you can see when home clears up.
+  const stops = hours.map((i, j) => {
+    const from = last ? Math.max(0, (j - 0.5) / last) : 0;
+    const to = last ? Math.min(1, (j + 0.5) / last) : 1;
+    return `${colors[skyAt(seattle, i)]} ${from * 100}% ${to * 100}%`;
   });
+  els.track.style.background = `linear-gradient(to right, ${stops.join(', ')})`;
 
-  window.L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>',
-    maxZoom: 16,
-  }).addTo(map);
-
-  routeLayer = window.L.layerGroup().addTo(map);
-  markersLayer = window.L.layerGroup().addTo(map);
+  const startsNow = hours[0] === state.nowIndex;
+  const firstTomorrow = hours.findIndex(isTomorrow);
+  const first = startsNow ? 'Now' : `${when(hours[0]).replace(' at', ',')}`;
+  let ticks = `<span style="--at:0">${first.charAt(0).toUpperCase()}${first.slice(1)}</span>`;
+  if (firstTomorrow > 0) ticks += `<span style="--at:${firstTomorrow / last}">Tomorrow</span>`;
+  els.ticks.innerHTML = ticks;
+  els.when.hidden = false;
 }
 
-function renderFallbackRadar(evaluated, selected) {
-  const width = 620;
-  const height = 420;
-  const cx = width / 2;
-  const cy = height / 2;
-  const maxDist = Math.max(250, selected?.miles ? selected.miles * 1.35 : 400);
+/* ---------- The answer ---------- */
 
-  const dots = evaluated
-    .filter((loc) => !loc.isOrigin && loc.miles <= maxDist)
-    .slice(0, 40)
-    .map((loc) => {
-      const r = Math.min(170, (loc.miles / maxDist) * 165);
-      const dx = (loc.lon - SEATTLE_ORIGIN.lon) * Math.cos((SEATTLE_ORIGIN.lat * Math.PI) / 180);
-      const dy = -(loc.lat - SEATTLE_ORIGIN.lat);
-      const angle = Math.atan2(dy, dx);
-      const x = cx + Math.cos(angle) * r;
-      const y = cy + Math.sin(angle) * r;
-      const isSel = selected && loc.id === selected.id;
-      const fill = isSel
-        ? '#f59e0b'
-        : loc.eval.skyTier === 'sunny'
-          ? '#fbbf24'
-          : loc.eval.skyTier === 'partly'
-            ? '#60a5c7'
-            : '#98aab2';
-      const rad = isSel ? 7 : loc.eval.skyTier === 'sunny' ? 5 : 3.5;
-      return `
-        <circle cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="${rad}" fill="${fill}" stroke="#fff" stroke-width="1.5" />
-        ${
-          isSel
-            ? `<line x1="${cx}" y1="${cy}" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="#eb930e" stroke-width="2" stroke-dasharray="5 4" />
-               <text x="${(x + 10).toFixed(1)}" y="${(y + 4).toFixed(1)}" font-size="12" font-weight="700" fill="#132328">${escapeHtml(loc.name)}</text>`
-            : ''
-        }
-      `;
-    })
-    .join('');
+function renderAnswer(i, skies, winner) {
+  const { places } = state.forecast;
+  const isNow = i === state.nowIndex;
+  const time = when(i);
+  const sundown = places[0].day[state.nowIndex] === 1 ? '' : 'The sun’s down in Seattle. ';
+  const seattle = describe(places[0], i);
 
-  els.mapContainer.innerHTML = `
-    <div class="radar-fallback">
-      <svg viewBox="0 0 ${width} ${height}" aria-label="Distance radar from Seattle">
-        <circle cx="${cx}" cy="${cy}" r="55" fill="none" stroke="rgba(19,35,40,0.1)" />
-        <circle cx="${cx}" cy="${cy}" r="110" fill="none" stroke="rgba(19,35,40,0.1)" />
-        <circle cx="${cx}" cy="${cy}" r="165" fill="none" stroke="rgba(19,35,40,0.1)" />
-        ${dots}
-        <circle cx="${cx}" cy="${cy}" r="7" fill="#1b4d3e" stroke="#fff" stroke-width="2" />
-        <text x="${cx + 10}" y="${cy + 4}" font-size="12" font-weight="700" fill="#1b4d3e">Seattle</text>
-      </svg>
-    </div>
-  `;
-}
+  let lead;
+  let place;
+  let detail;
+  let note = '';
+  let link = null;
 
-function getSunnyCandidates(evaluated) {
-  const nonOrigin = evaluated.filter((loc) => !loc.isOrigin);
-  const pureSunny = nonOrigin.filter((loc) => loc.eval.isSunny);
-  if (pureSunny.length > 0) {
-    return { list: pureSunny, fallbackUsed: false };
-  }
-  const partly = nonOrigin.filter((loc) => loc.eval.isPartlySunny);
-  if (partly.length > 0) {
-    return { list: partly, fallbackUsed: true };
-  }
-  return { list: [], fallbackUsed: true };
-}
-
-function getBadgeText(loc, mode, fallbackUsed) {
-  if (loc.isOrigin) {
-    return mode === 'tomorrow' ? 'SUNNY AT HOME TOMORROW' : 'SUNNY RIGHT HERE';
-  }
-  if (fallbackUsed) {
-    return 'CLOSEST SUNBREAKS RIGHT NOW';
-  }
-  if (mode === 'tomorrow') {
-    return loc.tag ? `TOMORROW'S CLOSEST SUN · ${loc.tag.toUpperCase()}` : "TOMORROW'S CLOSEST SUN";
-  }
-  if (loc.tag) {
-    return `CLOSEST SUN · ${loc.tag.toUpperCase()}`;
-  }
-  if (loc.miles <= 90) return 'CLOSEST SUN · QUICK ESCAPE';
-  if (loc.miles <= 220) return 'CLOSEST SUN · EASY DAY TRIP';
-  if (loc.miles <= 480) return 'CLOSEST SUN · ROAD TRIP';
-  return 'CLOSEST SUN · FLIGHT NEEDED';
-}
-
-function renderSeattleStatus(seattle) {
-  if (!seattle) return;
-  const dotClass =
-    seattle.eval.skyTier === 'sunny'
-      ? 'is-sunny'
-      : seattle.eval.skyTier === 'partly'
-        ? 'is-partly'
-        : seattle.eval.skyTier === 'night'
-          ? 'is-night'
-          : '';
-
-  const prefix = state.mode === 'tomorrow' ? 'Seattle tomorrow' : 'Seattle right now';
-  const temp = seattle.eval.temp ?? seattle.temp;
-  els.seattleStatus.innerHTML = `
-    <span class="status-dot ${dotClass}"></span>
-    <span>${prefix}: <strong>${temp}°F</strong> · ${escapeHtml(seattle.eval.statusLabel)} (${seattle.eval.clouds}% clouds)</span>
-  `;
-}
-
-function renderHero(seattle, winner, sunnyCandidates, fallbackUsed) {
-  const isNow = state.mode === 'now';
-  const isSeattleNight = isNow && !seattle.eval.isDay;
-  const seattleIsSunny = seattle.eval.isSunny;
-  const nextSeattleSun = findNextSeattleSun(seattle);
-
-  // Set page mood
-  if (seattleIsSunny) {
-    document.body.dataset.mood = 'sunny';
-  } else if (isSeattleNight) {
-    document.body.dataset.mood = 'night';
-  } else {
-    document.body.dataset.mood = 'escape';
-  }
-
-  els.heroCard.className = 'hero-card';
-  if (seattleIsSunny) els.heroCard.classList.add('is-seattle-sunny');
-  else if (isSeattleNight) els.heroCard.classList.add('is-night-mode');
-  else if (winner) els.heroCard.classList.add('is-winner');
-
-  // Case 1: Seattle itself IS sunny!
-  if (seattleIsSunny) {
-    const backup = sunnyCandidates[0];
-    const remainingText =
-      isNow && seattle.eval.remainingSunHrs > 0
-        ? `~${seattle.eval.remainingSunHrs} hr${seattle.eval.remainingSunHrs === 1 ? '' : 's'} left`
-        : isNow && seattle.sunset
-          ? `Sunset ${seattle.sunset}`
-          : seattle.eval.sunshineHrs != null
-            ? `${seattle.eval.sunshineHrs} hrs sunshine`
-            : 'Sunny';
-
-    els.heroCard.innerHTML = `
-      <div class="hero-grid">
-        <div>
-          <div class="hero-eyebrow-row">
-            <span class="eyebrow-pill">${getBadgeText(seattle, state.mode, false)}</span>
-            <span class="eyebrow-pill is-evergreen">0 miles away</span>
-          </div>
-          <h2 class="hero-headline">
-            ${isNow ? 'Look outside — Seattle is sunny!' : 'Seattle gets sun tomorrow!'}
-          </h2>
-          <p class="hero-quip">
-            ${
-              isNow
-                ? 'Drop everything, grab sunglasses, and soak it in before the marine layer changes its mind.'
-                : 'Tomorrow is looking legitimately bright right here in Seattle. No pass crossing required.'
-            }
-          </p>
-          <div class="hero-actions">
-            ${
-              backup
-                ? `<button type="button" class="btn-secondary" id="hero-backup-btn">
-                     Next closest sun: ${escapeHtml(backup.name)} (${backup.miles} mi)
-                   </button>`
-                : ''
-            }
-          </div>
-        </div>
-        <div class="hero-metrics">
-          <div class="metric-box is-highlight">
-            <span class="metric-label">Seattle Sky</span>
-            <span class="metric-value">${getSkyIcon('sunny')} ${seattle.eval.clouds}%</span>
-            <span class="metric-sub">${escapeHtml(seattle.eval.statusLabel)}</span>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">Temperature</span>
-            <span class="metric-value">${seattle.eval.temp ?? seattle.temp}°F</span>
-            <span class="metric-sub">${isNow ? `Feels like ${seattle.feelsLike}°F` : `High ${seattle.eval.highTemp ?? seattle.eval.temp}°F`}</span>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">${isNow ? 'Sun Window' : 'Daily Sun'}</span>
-            <span class="metric-value">${remainingText}</span>
-            <span class="metric-sub">${seattle.sunset ? `Sunset ${seattle.sunset}` : 'Pacific Time'}</span>
-          </div>
-          <div class="metric-box">
-            <span class="metric-label">Sunny Nearby</span>
-            <span class="metric-value">${sunnyCandidates.length}</span>
-            <span class="metric-sub">other spots clear</span>
-          </div>
-        </div>
-      </div>
-    `;
-
-    const backupBtn = document.getElementById('hero-backup-btn');
-    if (backupBtn && backup) {
-      backupBtn.addEventListener('click', () => selectLocation(backup.id, true));
-    }
-    return;
-  }
-
-  // Case 2: No sunny spots anywhere in our list (very rare)
   if (!winner) {
-    els.heroCard.innerHTML = `
-      <div class="hero-grid">
-        <div>
-          <div class="hero-eyebrow-row">
-            <span class="eyebrow-pill is-slate">WALL-TO-WALL CLOUDS</span>
-          </div>
-          <h2 class="hero-headline">Even the desert is hiding the sun.</h2>
-          <p class="hero-quip">
-            None of the ${state.evaluated.length - 1} places we checked have clear skies ${isNow ? 'right now' : 'tomorrow'}.
-            ${isNow ? 'Try checking <strong>Tomorrow</strong> instead.' : ''}
-          </p>
-          ${
-            isNow
-              ? `<div class="hero-actions">
-                   <button type="button" class="btn-primary" id="hero-tomorrow-btn">Check tomorrow</button>
-                 </div>`
-              : ''
-          }
-        </div>
-      </div>
-    `;
-    document.getElementById('hero-tomorrow-btn')?.addEventListener('click', () => setMode('tomorrow'));
-    return;
-  }
-
-  // Case 3: Seattle is cloudy/dark and we found a closest sunny destination!
-  const winnerIdx = sunnyCandidates.findIndex((c) => c.id === winner.id);
-  const nextCandidate = sunnyCandidates[(winnerIdx + 1) % sunnyCandidates.length];
-  const dirUrl = buildDirectionsUrl(winner, winner.travel.mode);
-  const dirLabel =
-    winner.travel.mode === 'flight' ? 'Search Flights from SEA' : 'Directions from Seattle';
-
-  const nightBannerNote = isSeattleNight
-    ? `The sun has set in Seattle${seattle.sunset ? ` (sunset ${seattle.sunset})` : ''}. The closest place where it's still shining right now is `
-    : '';
-
-  const hasSunLeft = isNow && winner.eval.remainingSunHrs > 0;
-  const sunWindowLabel = isNow
-    ? hasSunLeft
-      ? 'Sun Left'
-      : 'Local Sunset'
-    : 'Sunshine Total';
-
-  const sunWindowValue = isNow
-    ? hasSunLeft
-      ? `~${winner.eval.remainingSunHrs} hr${winner.eval.remainingSunHrs === 1 ? '' : 's'}`
-      : winner.sunset || 'Daylight'
-    : winner.eval.sunshineHrs != null
-      ? `${winner.eval.sunshineHrs} hrs`
-      : 'Midday';
-
-  const sunWindowSub = isNow
-    ? hasSunLeft
-      ? `Local ${winner.localTime || ''} · Sunset ${winner.sunset || '—'}`
-      : `Local ${winner.localTime || ''} · Passing window`
-    : `Tomorrow forecast (11 AM–3 PM)`;
-
-  const nextSeattleHtml = nextSeattleSun
-    ? `Next sunny break in Seattle: <strong>${nextSeattleSun.dayLabel} around ${nextSeattleSun.timeLabel}</strong> (${nextSeattleSun.clouds}% clouds, ${nextSeattleSun.temp}°F)`
-    : `No clear sunbreaks forecast in Seattle over the next 48 hours.`;
-
-  els.heroCard.innerHTML = `
-    <div class="hero-grid">
-      <div>
-        <div class="hero-eyebrow-row">
-          <span class="eyebrow-pill">${escapeHtml(getBadgeText(winner, state.mode, fallbackUsed))}</span>
-          ${
-            isSeattleNight
-              ? `<span class="eyebrow-pill is-night">After dark in Seattle</span>`
-              : ''
-          }
-          <span class="eyebrow-pill is-slate">${winner.miles.toLocaleString()} mi ${winner.bearing}</span>
-        </div>
-
-        <h2 class="hero-headline">
-          ${escapeHtml(winner.name)}<span class="hero-region">, ${escapeHtml(winner.region)}</span>
-        </h2>
-
-        <p class="hero-quip">
-          ${nightBannerNote}${escapeHtml(winner.note)}
-        </p>
-
-        <div class="hero-actions">
-          <a class="btn-primary ${isSeattleNight ? '' : 'btn-sun'}" href="${escapeHtml(dirUrl)}" target="_blank" rel="noopener noreferrer">
-            ${escapeHtml(dirLabel)} ↗
-          </a>
-          ${
-            isSeattleNight
-              ? `<button type="button" class="btn-primary" id="hero-tomorrow-btn">
-                   Check tomorrow's PNW sun →
-                 </button>`
-              : ''
-          }
-          <button type="button" class="btn-secondary" id="hero-center-btn">
-            Show on map
-          </button>
-          ${
-            nextCandidate && nextCandidate.id !== winner.id
-              ? `<button type="button" class="btn-secondary" id="hero-next-btn">
-                   Runner-up: ${escapeHtml(nextCandidate.name)} (${nextCandidate.miles.toLocaleString()} mi) →
-                 </button>`
-              : ''
-          }
-        </div>
-      </div>
-
-      <div class="hero-metrics">
-        <div class="metric-box is-highlight">
-          <span class="metric-label">${isNow ? 'Sky Right Now' : 'Tomorrow Sky'}</span>
-          <span class="metric-value">${getSkyIcon(winner.eval.skyTier)} ${winner.eval.clouds}% clouds</span>
-          <span class="metric-sub">${escapeHtml(winner.eval.statusLabel)}</span>
-        </div>
-
-        <div class="metric-box">
-          <span class="metric-label">Distance &amp; Travel</span>
-          <span class="metric-value">${winner.miles.toLocaleString()} mi</span>
-          <span class="metric-sub">${escapeHtml(winner.travel.label)}</span>
-        </div>
-
-        <div class="metric-box">
-          <span class="metric-label">Temperature</span>
-          <span class="metric-value">${winner.eval.temp ?? winner.temp}°F</span>
-          <span class="metric-sub">${isNow ? `Feels ${winner.feelsLike}°F · Wind ${winner.windMph} mph` : `Daily high ${winner.eval.highTemp ?? winner.eval.temp}°F`}</span>
-        </div>
-
-        <div class="metric-box">
-          <span class="metric-label">${escapeHtml(sunWindowLabel)}</span>
-          <span class="metric-value">${escapeHtml(sunWindowValue)}</span>
-          <span class="metric-sub">${escapeHtml(sunWindowSub)}</span>
-        </div>
-      </div>
-    </div>
-
-    <div class="seattle-outlook-bar">
-      <span class="outlook-highlight">
-        <span>${getSkyIcon(seattle.eval.skyTier)}</span>
-        <span>${nextSeattleHtml}</span>
-      </span>
-      <span>${sunnyCandidates.length} sunny place${sunnyCandidates.length === 1 ? '' : 's'} found out of ${state.evaluated.length - 1} checked</span>
-    </div>
-  `;
-
-  document.getElementById('hero-center-btn')?.addEventListener('click', () => {
-    selectLocation(winner.id, true);
-  });
-
-  document.getElementById('hero-tomorrow-btn')?.addEventListener('click', () => {
-    setMode('tomorrow');
-  });
-
-  document.getElementById('hero-next-btn')?.addEventListener('click', () => {
-    if (nextCandidate) selectLocation(nextCandidate.id, true);
-  });
-}
-
-function renderMap(evaluated, selected, shouldFitBounds = false) {
-  if (typeof window.L === 'undefined') {
-    renderFallbackRadar(evaluated, selected);
-    return;
-  }
-
-  initMap();
-  markersLayer.clearLayers();
-  routeLayer.clearLayers();
-
-  const seattle = evaluated.find((l) => l.isOrigin);
-
-  // Draw route arc from Seattle to selected destination
-  if (selected && !selected.isOrigin) {
-    const { pts, endLon } = buildCurvedArc(
-      SEATTLE_ORIGIN.lat,
-      SEATTLE_ORIGIN.lon,
-      selected.lat,
-      selected.lon
-    );
-
-    window.L.polyline(pts, {
-      color: '#eb930e',
-      weight: 3.2,
-      opacity: 0.85,
-      dashArray: '7 7',
-      lineCap: 'round',
-    }).addTo(routeLayer);
-
-    els.mapRouteLabel.textContent = `Seattle → ${selected.name}, ${selected.region} (${selected.miles.toLocaleString()} mi · ${selected.travel.short})`;
-
-    if (shouldFitBounds) {
-      const bounds = window.L.latLngBounds([
-        [SEATTLE_ORIGIN.lat, SEATTLE_ORIGIN.lon],
-        [selected.lat, endLon],
-      ]);
-      map.fitBounds(bounds, {
-        padding: [58, 58],
-        maxZoom: selected.miles < 75 ? 9 : 8,
-        animate: true,
-        duration: 0.65,
-      });
-    }
+    lead = `${sundown}Cloud everywhere ${time}.`;
+    place = 'No sun';
+    detail = `None of the ${SPOTS.length - 1} places we check, from Vancouver to Phoenix, has clear sky. Drag the sun along the day to find the next break.`;
   } else {
-    els.mapRouteLabel.textContent = 'Centered on Seattle & Puget Sound';
-    if (shouldFitBounds) {
-      map.setView([SEATTLE_ORIGIN.lat, SEATTLE_ORIGIN.lon], 8, { animate: true });
-    }
-  }
-
-  // Add markers for all locations (render cloudy first, sunny on top, selected & Seattle highest)
-  const sortedForZ = [...evaluated].sort((a, b) => {
-    const rank = (loc) => {
-      if (loc.id === selected?.id) return 4;
-      if (loc.isOrigin) return 3;
-      if (loc.eval.skyTier === 'sunny') return 2;
-      if (loc.eval.skyTier === 'partly') return 1;
-      return 0;
-    };
-    return rank(a) - rank(b);
-  });
-
-  sortedForZ.forEach((loc) => {
-    const displayLon = loc.isOrigin ? loc.lon : unwrapLon(SEATTLE_ORIGIN.lon, loc.lon);
-    const isSel = selected && loc.id === selected.id && !loc.isOrigin;
-
-    let html = '';
-    let iconSize = [14, 14];
-    let zIndexOffset = 0;
-
-    if (loc.isOrigin) {
-      html = `
-        <div class="marker-pin">
-          <div class="marker-seattle"></div>
-          <span class="marker-label">Seattle</span>
-        </div>
-      `;
-      iconSize = [20, 20];
-      zIndexOffset = 600;
-    } else if (isSel) {
-      html = `
-        <div class="marker-pin">
-          <div class="marker-winner"></div>
-          <span class="marker-label is-sun">☀ ${escapeHtml(loc.name)} · ${loc.miles.toLocaleString()} mi</span>
-        </div>
-      `;
-      iconSize = [26, 26];
-      zIndexOffset = 900;
-    } else if (loc.eval.skyTier === 'sunny') {
-      html = `<div class="marker-pin"><div class="marker-sunny"></div></div>`;
-      iconSize = [15, 15];
-      zIndexOffset = 300;
-    } else if (loc.eval.skyTier === 'partly') {
-      html = `<div class="marker-pin"><div class="marker-partly"></div></div>`;
-      iconSize = [12, 12];
-      zIndexOffset = 150;
+    const closest =
+      skies[winner.index] === 'sun'
+        ? `The closest sun ${time} is`
+        : `No full sun ${time}. The closest sunbreaks are`;
+    if (winner.home) {
+      lead = `${sundown}${closest}`;
+      place = 'Right here';
+      detail = isNow ? `Seattle is ${seattle}. Go outside.` : `Expect ${seattle} in Seattle.`;
     } else {
-      html = `<div class="marker-pin"><div class="marker-cloudy"></div></div>`;
-      iconSize = [10, 10];
-      zIndexOffset = 50;
+      const there = describe(places[winner.index], i);
+      const where = `${winner.miles.toLocaleString()} miles ${winner.direction}${winner.in ? ` in ${winner.in}` : ''}, ${winner.travel.text}.`;
+      lead = `${sundown}${closest} in`;
+      place = winner.name;
+      detail = isNow
+        ? `${where} It’s ${there} there. Seattle is ${seattle}.`
+        : `${where} Expect ${there} there, ${seattle} in Seattle.`;
+      note = winner.note;
+      link = winner;
     }
+  }
 
-    const icon = window.L.divIcon({
-      html,
-      className: 'leaflet-div-icon',
-      iconSize,
-      iconAnchor: [iconSize[0] / 2, iconSize[1] / 2],
-    });
+  els.lead.textContent = lead;
+  els.place.textContent = place;
+  els.detail.textContent = detail;
+  els.note.textContent = note;
+  els.retry.hidden = true;
+  els.go.hidden = !link;
+  if (link) {
+    els.go.href = directionsUrl(link);
+    els.go.textContent = link.travel.byPlane ? 'Find flights' : 'Get directions';
+  }
+  els.hour.setAttribute('aria-valuetext', time);
+}
 
-    const marker = window.L.marker([loc.lat, displayLon], { icon, zIndexOffset });
-    marker.bindTooltip(
-      `<strong>${escapeHtml(loc.name)}, ${escapeHtml(loc.region)}</strong><br/>${getSkyIcon(loc.eval.skyTier)} ${escapeHtml(loc.eval.statusLabel)} · ${loc.eval.clouds}% clouds · ${loc.eval.temp ?? loc.temp}°F${loc.isOrigin ? '' : ` · ${loc.miles.toLocaleString()} mi`}`,
-      { direction: 'top', offset: [0, -8] }
-    );
-    marker.on('click', () => {
-      if (!loc.isOrigin) {
-        selectLocation(loc.id, true);
-      } else if (seattle) {
-        renderInspectCard(seattle);
+function renderCredit() {
+  const checked = clockText.format(state.forecast.checkedAt);
+  const old = Date.now() - state.forecast.checkedAt > FRESH_FOR_MS;
+  els.credit.innerHTML = `Forecast from <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>, checked at ${checked}${
+    old ? ' (couldn’t refresh just now)' : ''
+  }. Distances are straight lines from downtown Seattle and travel times are rough.`;
+}
+
+function renderError() {
+  els.lead.textContent = 'Couldn’t load the forecast.';
+  els.place.textContent = '';
+  els.detail.textContent = 'Check your connection, then try again.';
+  els.note.textContent = '';
+  els.go.hidden = true;
+  els.retry.hidden = false;
+  els.when.hidden = true;
+}
+
+/* ---------- The map ---------- */
+
+const RAYS = Array.from({ length: 8 }, (_, n) => {
+  const a = (n * Math.PI) / 4;
+  const p = (r) => `${(Math.cos(a) * r).toFixed(1)},${(Math.sin(a) * r).toFixed(1)}`;
+  return `M${p(12)}L${p(16.5)}`;
+}).join('');
+
+const at = (spot) => `style="--x:${spot.x.toFixed(1)};--y:${spot.y.toFixed(1)}"`;
+
+function renderMap(i, skies, winner) {
+  const { places } = state.forecast;
+  const rank = (spot) =>
+    spot === winner ? 4 : spot.home ? 3 : { sun: 2, breaks: 1, cloud: 0 }[skies[spot.index]];
+  const drawn = [...SPOTS].sort((a, b) => rank(a) - rank(b));
+
+  // Pools of light on the land wherever there is sun.
+  els.light.innerHTML = drawn
+    .filter((spot) => skies[spot.index] !== 'cloud')
+    .map((spot) => `<circle class="pool ${skies[spot.index]}" ${at(spot)} r="64" fill="url(#sunlight)" />`)
+    .join('');
+
+  els.spots.innerHTML = drawn
+    .map((spot) => {
+      const sky = skies[spot.index];
+      const about = `${spot.name}, ${describe(places[spot.index], i)}${spot.home ? '' : `, ${spot.miles} miles away`}`;
+      let mark = `<circle class="dot ${sky}" r="${{ sun: 6, breaks: 5, cloud: 3.5 }[sky]}" />`;
+      if (spot === winner) {
+        mark = `<circle class="pulse" r="9" /><path class="rays" d="${RAYS}" /><circle class="dot sun" r="8.5" />`;
+      } else if (spot.home) {
+        mark = `<circle class="dot home" r="6.5" />`;
       }
-    });
-    marker.addTo(markersLayer);
-  });
-
-  renderInspectCard(selected || seattle);
-}
-
-function renderInspectCard(loc) {
-  if (!loc) {
-    els.mapInspectCard.hidden = true;
-    return;
-  }
-
-  const isWinner = loc.id === state.winnerId;
-  const dirUrl = buildDirectionsUrl(loc, loc.travel.mode);
-
-  els.mapInspectCard.hidden = false;
-  els.mapInspectCard.innerHTML = `
-    <div class="inspect-top">
-      <div>
-        <p class="inspect-name">${escapeHtml(loc.name)}, ${escapeHtml(loc.region)}</p>
-        <p class="inspect-sub">${isWinner ? 'Closest sunny spot · ' : ''}${escapeHtml(loc.area)}</p>
-      </div>
-      <span class="sky-pill tier-${loc.eval.skyTier}">${getSkyIcon(loc.eval.skyTier)} ${escapeHtml(loc.eval.statusLabel)}</span>
-    </div>
-    <div class="inspect-stats">
-      <span class="inspect-chip">${loc.eval.temp ?? loc.temp}°F</span>
-      <span class="inspect-chip">${loc.eval.clouds}% clouds</span>
-      ${loc.isOrigin ? '' : `<span class="inspect-chip">${loc.miles.toLocaleString()} mi · ${escapeHtml(loc.travel.short)}</span>`}
-    </div>
-    ${
-      loc.isOrigin
-        ? ''
-        : `<a class="inspect-link" href="${escapeHtml(dirUrl)}" target="_blank" rel="noopener noreferrer">
-             ${loc.travel.mode === 'flight' ? 'Check flights from SEA' : 'Open driving directions'} ↗
-           </a>`
-    }
-  `;
-}
-
-function renderList(evaluated) {
-  const nonOrigin = evaluated.filter((l) => !l.isOrigin);
-  const applyDriveFilter = (arr) =>
-    state.driveableOnly ? arr.filter((l) => l.travel.mode !== 'flight') : arr;
-
-  const sunnyAll = applyDriveFilter(nonOrigin.filter((l) => l.eval.isSunny));
-  const allFiltered = applyDriveFilter(nonOrigin);
-
-  els.sunnyCount.textContent = String(sunnyAll.length);
-  els.allCount.textContent = String(allFiltered.length);
-
-  const items = state.tab === 'sunny' ? sunnyAll : allFiltered;
-
-  if (items.length === 0) {
-    const suggestion = state.driveableOnly
-      ? 'No sunny spots within driving range. Uncheck "Driveable only" or switch to Tomorrow.'
-      : state.mode === 'now'
-        ? 'No clear skies found right now. Try checking Tomorrow or switch to "All checked".'
-        : 'Every spot checked is forecast to be cloudy tomorrow.';
-
-    els.locationsList.innerHTML = `
-      <div class="empty-list">
-        <p>${escapeHtml(suggestion)}</p>
-        ${
-          state.driveableOnly
-            ? `<button type="button" class="pill-btn" id="clear-drive-filter">Show flights too</button>`
-            : state.mode === 'now'
-              ? `<button type="button" class="pill-btn" id="empty-tomorrow-btn">Check tomorrow</button>`
-              : ''
-        }
-      </div>
-    `;
-
-    document.getElementById('clear-drive-filter')?.addEventListener('click', () => {
-      state.driveableOnly = false;
-      els.driveableOnly.checked = false;
-      renderAll(false);
-    });
-    document.getElementById('empty-tomorrow-btn')?.addEventListener('click', () => {
-      setMode('tomorrow');
-    });
-    return;
-  }
-
-  els.locationsList.innerHTML = items
-    .map((loc, idx) => {
-      const isSelected = loc.id === state.selectedId;
-      const isTopWinner = loc.id === state.winnerId;
-      const rowClasses = [
-        'loc-row',
-        loc.eval.isSunny ? 'is-sunny' : '',
-        isTopWinner ? 'is-top-winner' : '',
-        isSelected ? 'is-selected' : '',
-      ]
-        .filter(Boolean)
-        .join(' ');
-
-      return `
-        <button type="button" class="${rowClasses}" data-id="${escapeHtml(loc.id)}" role="listitem">
-          <span class="loc-rank">${idx + 1}</span>
-          <span class="loc-main">
-            <span class="loc-title-line">
-              <span class="loc-name">${escapeHtml(loc.name)}, ${escapeHtml(loc.region)}</span>
-              ${loc.tag ? `<span class="loc-tag">${escapeHtml(loc.tag)}</span>` : ''}
-            </span>
-            <span class="loc-meta">
-              <span>${loc.miles.toLocaleString()} mi ${loc.bearing}</span>
-              <span>·</span>
-              <span>${escapeHtml(loc.travel.short)}</span>
-            </span>
-          </span>
-          <span class="loc-right">
-            <span class="sky-pill tier-${loc.eval.skyTier}">${getSkyIcon(loc.eval.skyTier)} ${escapeHtml(loc.eval.statusLabel)}</span>
-            <span class="loc-temp-clouds">${loc.eval.temp ?? loc.temp}°F · ${loc.eval.clouds}%</span>
-          </span>
-        </button>
-      `;
+      return `<g class="spot" ${at(spot)} data-id="${spot.id}" tabindex="0" role="button" aria-label="${about}"><circle class="hit" r="15" />${mark}</g>`;
     })
     .join('');
 
-  els.locationsList.querySelectorAll('.loc-row').forEach((btn) => {
-    btn.addEventListener('click', () => {
-      const id = btn.getAttribute('data-id');
-      if (id) selectLocation(id, true);
-    });
-  });
-}
+  // Labels only for Seattle, the answer, and whatever you tapped. The answer's name
+  // sits above or below its sun, away from Seattle; the others sit beside their dots.
+  const frame = state.wide ? WHOLE_WEST : frameAround(winner);
+  const picked = SPOTS.find((spot) => spot.id === state.picked);
+  const beside = (spot, onLeft) =>
+    `<text class="label" ${at(spot)} x="${onLeft ? -13 : 13}" y="5" text-anchor="${onLeft ? 'end' : 'start'}">${spot.name}</text>`;
+  let labels = '';
+  if (winner) {
+    const above = winner.y < HOME.y;
+    labels += `<text class="label strong" ${at(winner)} y="${above ? -25 : 37}" text-anchor="middle">${winner.name}</text>`;
+  }
+  if (winner !== HOME) labels += beside(HOME, winner ? winner.x >= HOME.x : false);
+  if (picked && picked !== winner && picked !== HOME) labels += beside(picked, picked.x > frame[0] + frame[2] / 2);
+  els.labels.innerHTML = labels;
 
-function selectLocation(id, fitMap = true) {
-  state.selectedId = id;
-  const selected = state.evaluated.find((l) => l.id === id);
-  renderMap(state.evaluated, selected, fitMap);
-  renderList(state.evaluated);
-
-  // Scroll list row into view smoothly if present
-  const activeRow = els.locationsList.querySelector(`.loc-row[data-id="${CSS.escape(id)}"]`);
-  activeRow?.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
-}
-
-function renderAll(resetSelectionToWinner = true) {
-  if (!state.rawLocations.length) return;
-
-  state.evaluated = evaluateLocations(state.rawLocations, state.mode);
-  const seattle = state.evaluated.find((l) => l.isOrigin);
-  const { list: sunnyCandidates, fallbackUsed } = getSunnyCandidates(state.evaluated);
-  const winner = seattle.eval.isSunny ? seattle : sunnyCandidates[0] ?? null;
-
-  state.winnerId = winner?.id ?? null;
-
-  if (resetSelectionToWinner || !state.selectedId) {
-    state.selectedId = winner?.isOrigin ? sunnyCandidates[0]?.id ?? seattle.id : winner?.id ?? seattle.id;
+  // What you tapped, spelled out in the corner of the map.
+  els.picked.hidden = !picked;
+  if (picked) {
+    els.picked.textContent = `${picked.name}: ${describe(places[picked.index], i)}${picked.home ? '' : `, ${picked.miles.toLocaleString()} miles away`}`;
   }
 
-  const selected = state.evaluated.find((l) => l.id === state.selectedId) ?? winner ?? seattle;
+  // A dotted hop from Seattle to the answer.
+  if (winner && !winner.home) {
+    const dx = winner.x - HOME.x;
+    const dy = winner.y - HOME.y;
+    const cx = HOME.x + dx / 2 - dy * 0.14;
+    const cy = HOME.y + dy / 2 + dx * 0.14;
+    els.route.setAttribute('d', `M${HOME.x},${HOME.y}Q${cx},${cy} ${winner.x},${winner.y}`);
+  } else {
+    els.route.setAttribute('d', '');
+  }
 
-  renderSeattleStatus(seattle);
-  renderHero(seattle, winner, sunnyCandidates, fallbackUsed);
-  renderMap(state.evaluated, selected, resetSelectionToWinner);
-  renderList(state.evaluated);
+  els.zoom.hidden = false;
+  els.zoom.textContent = state.wide ? 'Zoom in' : 'Zoom out';
+  moveTo(frame);
 }
 
-function setMode(mode) {
-  if (state.mode === mode) return;
-  state.mode = mode;
-  document.querySelectorAll('[data-mode]').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.mode === mode);
-  });
-  renderAll(true);
+/** A square around Seattle and the answer, with room for their labels. */
+function frameAround(winner) {
+  if (!winner || winner.home) return AROUND_HOME;
+  const side = Math.max(170, Math.max(Math.abs(winner.x - HOME.x), Math.abs(winner.y - HOME.y)) * 1.75);
+  return [(winner.x + HOME.x - side) / 2, (winner.y + HOME.y - side) / 2, side, side];
 }
 
-function setTab(tab) {
-  state.tab = tab;
-  document.querySelectorAll('[data-tab]').forEach((btn) => {
-    btn.classList.toggle('is-active', btn.dataset.tab === tab);
-  });
-  renderList(state.evaluated);
+function showFrame(frame) {
+  state.frame = frame;
+  els.map.setAttribute('viewBox', frame.map((n) => n.toFixed(2)).join(' '));
+  // --k is map units per screen pixel, so dots and labels keep their size at any zoom.
+  const box = els.map.getBoundingClientRect();
+  const pixelsPerUnit = Math.min(box.width / frame[2], box.height / frame[3]) || 1;
+  els.map.style.setProperty('--k', (1 / pixelsPerUnit).toFixed(4));
 }
 
-function updateTimestamp() {
-  if (!state.lastUpdated) return;
-  const formatted = state.lastUpdated.toLocaleTimeString([], {
-    hour: 'numeric',
-    minute: '2-digit',
-  });
-  els.updatedMeta.textContent = `Live scan updated at ${formatted} · ${state.rawLocations.length} locations`;
+let glide = 0;
+function moveTo(target) {
+  cancelAnimationFrame(glide);
+  const from = state.frame;
+  const still = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
+  if (!from || still || from.every((n, j) => Math.abs(n - target[j]) < 0.01)) {
+    showFrame(target);
+    return;
+  }
+  const start = performance.now();
+  const step = (now) => {
+    const t = Math.min(1, (now - start) / 550);
+    const ease = 1 - (1 - t) ** 3;
+    showFrame(from.map((n, j) => n + (target[j] - n) * ease));
+    if (t < 1) glide = requestAnimationFrame(step);
+  };
+  glide = requestAnimationFrame(step);
 }
 
-async function loadWeather() {
+/* ---------- Putting it together ---------- */
+
+function render() {
+  const i = state.hours[state.position];
+  const skies = state.forecast.places.map((hours) => skyAt(hours, i));
+  // SPOTS run nearest to farthest with Seattle first, so the first match is the closest.
+  const winner =
+    SPOTS.find((spot) => skies[spot.index] === 'sun') ??
+    SPOTS.find((spot) => skies[spot.index] === 'breaks') ??
+    null;
+  renderAnswer(i, skies, winner);
+  renderMap(i, skies, winner);
+}
+
+async function refresh() {
   if (state.loading) return;
   state.loading = true;
-  els.refreshBtn.classList.add('is-spinning');
-  els.errorCard.hidden = true;
-
   try {
-    state.rawLocations = await fetchAllWeather();
-    state.lastUpdated = new Date();
-    updateTimestamp();
-    renderAll(true);
-  } catch (err) {
-    els.errorCard.hidden = false;
-    els.errorDetail.textContent =
-      err instanceof Error ? err.message : 'Network request failed while checking live skies.';
-    els.seattleStatus.innerHTML = `<span class="status-dot"></span><span>Unable to load live skies</span>`;
+    state.forecast = await getForecast();
+  } catch {
+    // Keep showing what we have; only a first load with nothing to show is an error.
+    if (!state.forecast) renderError();
+    return;
   } finally {
     state.loading = false;
-    els.refreshBtn.classList.remove('is-spinning');
   }
+  findHours();
+  renderSlider();
+  renderCredit();
+  render();
 }
 
-function bindEvents() {
-  document.querySelectorAll('[data-mode]').forEach((btn) => {
-    btn.addEventListener('click', () => setMode(btn.dataset.mode));
-  });
-
-  document.querySelectorAll('[data-tab]').forEach((btn) => {
-    btn.addEventListener('click', () => setTab(btn.dataset.tab));
-  });
-
-  els.driveableOnly.addEventListener('change', (e) => {
-    state.driveableOnly = e.target.checked;
-    renderList(state.evaluated);
-  });
-
-  els.refreshBtn.addEventListener('click', () => loadWeather());
-  els.retryBtn.addEventListener('click', () => loadWeather());
-
-  els.fitWinnerBtn.addEventListener('click', () => {
-    if (state.winnerId) {
-      selectLocation(state.winnerId, true);
-    }
-  });
+function pick(target) {
+  const id = target.closest?.('.spot')?.dataset.id;
+  if (!id || !state.forecast) return;
+  state.picked = state.picked === id ? null : id;
+  render();
 }
 
-// Boot
-bindEvents();
-initMap();
-loadWeather();
+$('land').setAttribute('d', LAND_PATH);
+$('land-clip').setAttribute('d', LAND_PATH);
+$('borders').setAttribute('d', BORDER_PATH);
+showFrame(AROUND_HOME);
+
+els.hour.addEventListener('input', () => {
+  state.position = Number(els.hour.value);
+  render();
+});
+els.zoom.addEventListener('click', () => {
+  state.wide = !state.wide;
+  render();
+});
+els.spots.addEventListener('click', (event) => pick(event.target));
+els.spots.addEventListener('keydown', (event) => {
+  if (event.key !== 'Enter' && event.key !== ' ') return;
+  event.preventDefault();
+  pick(event.target);
+  // The map is redrawn on every change, so hand focus back to the same place.
+  els.spots.querySelector(`[data-id="${event.target.dataset.id}"]`)?.focus();
+});
+els.retry.addEventListener('click', refresh);
+window.addEventListener('resize', () => state.frame && showFrame(state.frame));
+// Coming back to the tab re-reads the clock, and the network only if the cache has gone stale.
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible') refresh();
+});
+
+refresh();
