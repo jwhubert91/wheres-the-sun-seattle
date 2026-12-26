@@ -1,0 +1,175 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Where's the sun, Seattle?</title>
+    <meta
+      name="description"
+      content="Live radar to find the closest sunny place to Seattle right now — from the Olympic rain shadow to the high desert."
+    />
+    <link
+      rel="icon"
+      type="image/svg+xml"
+      href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Ccircle cx='32' cy='32' r='16' fill='%23F59E0B'/%3E%3Cg stroke='%23F59E0B' stroke-width='4.5' stroke-linecap='round'%3E%3Cline x1='32' y1='6' x2='32' y2='12'/%3E%3Cline x1='32' y1='52' x2='32' y2='58'/%3E%3Cline x1='6' y1='32' x2='12' y2='32'/%3E%3Cline x1='52' y1='32' x2='58' y2='32'/%3E%3Cline x1='13.6' y1='13.6' x2='17.9' y2='17.9'/%3E%3Cline x1='46.1' y1='46.1' x2='50.4' y2='50.4'/%3E%3Cline x1='50.4' y1='13.6' x2='46.1' y2='17.9'/%3E%3Cline x1='17.9' y1='46.1' x2='13.6' y2='50.4'/%3E%3C/g%3E%3C/svg%3E"
+    />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=DM+Sans:ital,opsz,wght@0,9..40,400;0,9..40,500;0,9..40,600;0,9..40,700;1,9..40,400&family=Fraunces:ital,opsz,wght@0,9..144,500;0,9..144,600;0,9..144,700;1,9..144,500&family=JetBrains+Mono:wght@400;500;600&display=swap"
+      rel="stylesheet"
+    />
+    <link
+      rel="stylesheet"
+      href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"
+      integrity="sha256-p4NxAoJBhIIN+hmNHrzRCf9tD/miZyoHS5obTRR9BMY="
+      crossorigin=""
+    />
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body data-mood="loading">
+    <div class="ambient-wash" aria-hidden="true"></div>
+
+    <div class="page-shell">
+      <header class="topbar">
+        <div class="brand">
+          <div class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
+              <circle class="sun-orb" cx="22" cy="18" r="9" fill="#F59E0B" />
+              <g class="sun-rays" stroke="#F59E0B" stroke-width="2.4" stroke-linecap="round">
+                <line x1="22" y1="4" x2="22" y2="6.8" />
+                <line x1="36" y1="18" x2="33.2" y2="18" />
+                <line x1="31.9" y1="8.1" x2="29.9" y2="10.1" />
+                <line x1="12.1" y1="8.1" x2="14.1" y2="10.1" />
+                <line x1="31.9" y1="27.9" x2="29.9" y2="25.9" />
+              </g>
+              <path
+                class="cloud-shape"
+                d="M11.5 31H26.5C29.2614 31 31.5 28.7614 31.5 26C31.5 23.49 29.65 21.41 27.24 21.05C26.38 17.85 23.46 15.5 20 15.5C15.86 15.5 12.5 18.86 12.5 23C12.5 23.15 12.51 23.3 12.52 23.45C10.22 23.92 8.5 25.95 8.5 28.4C8.5 29.84 9.84 31 11.5 31Z"
+                fill="#FFFFFF"
+                stroke="#1E353B"
+                stroke-width="1.8"
+                stroke-linejoin="round"
+              />
+            </svg>
+          </div>
+          <div class="brand-text">
+            <h1>Where's the sun, Seattle?</h1>
+            <p class="seattle-status" id="seattle-status">
+              <span class="status-dot"></span>
+              <span>Checking the Seattle sky…</span>
+            </p>
+          </div>
+        </div>
+
+        <div class="controls" role="toolbar" aria-label="Forecast controls">
+          <div class="segmented" role="group" aria-label="Time window">
+            <button type="button" class="seg-btn is-active" data-mode="now">Right now</button>
+            <button type="button" class="seg-btn" data-mode="tomorrow">Tomorrow</button>
+          </div>
+
+          <button type="button" class="icon-btn" id="refresh-btn" title="Refresh live weather">
+            <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+              <path
+                d="M16.5 10a6.5 6.5 0 1 1-1.9-4.6L16.5 7.3M16.5 3.5v3.8h-3.8"
+                stroke="currentColor"
+                stroke-width="1.7"
+                stroke-linecap="round"
+                stroke-linejoin="round"
+              />
+            </svg>
+            <span class="refresh-label">Refresh</span>
+          </button>
+        </div>
+      </header>
+
+      <main class="main-content">
+        <!-- Hero Answer Card -->
+        <section class="hero-card" id="hero-card" aria-live="polite">
+          <div class="hero-loading">
+            <div class="sun-loader" aria-hidden="true"></div>
+            <div>
+              <p class="hero-loading-title">Scanning 70 skies radiating out from Seattle…</p>
+              <p class="hero-loading-sub">
+                Checking the Olympic rain shadow, Cascades, Eastern WA, Oregon, California &amp; beyond
+              </p>
+            </div>
+          </div>
+        </section>
+
+        <!-- Error Banner (hidden by default) -->
+        <section class="error-card" id="error-card" hidden>
+          <p class="error-title">Couldn't reach the weather satellites</p>
+          <p class="error-detail" id="error-detail"></p>
+          <button type="button" class="btn-primary" id="retry-btn">Try again</button>
+        </section>
+
+        <!-- Interactive Map + Ranked List Split View -->
+        <section class="workspace-grid" id="workspace-grid">
+          <div class="panel map-panel">
+            <div class="panel-header">
+              <div class="panel-title-group">
+                <h2>Live Sun Map</h2>
+                <span class="panel-sub" id="map-route-label">Route from Seattle</span>
+              </div>
+              <div class="map-actions">
+                <button type="button" class="pill-btn" id="fit-winner-btn">
+                  Center on closest sun
+                </button>
+              </div>
+            </div>
+
+            <div class="map-stage">
+              <div id="sun-map" class="sun-map" role="region" aria-label="Interactive map of sunny locations"></div>
+              <div class="map-legend" aria-label="Map legend">
+                <span class="legend-item"><i class="dot dot-seattle"></i>Seattle</span>
+                <span class="legend-item"><i class="dot dot-winner"></i>Selected sun</span>
+                <span class="legend-item"><i class="dot dot-sunny"></i>Sunny</span>
+                <span class="legend-item"><i class="dot dot-partly"></i>Sunbreaks</span>
+                <span class="legend-item"><i class="dot dot-cloudy"></i>Cloudy / night</span>
+              </div>
+              <div class="map-inspect-card" id="map-inspect-card" hidden></div>
+            </div>
+          </div>
+
+          <aside class="panel list-panel">
+            <div class="panel-header list-header">
+              <div class="tab-group" role="tablist" aria-label="Filter locations">
+                <button type="button" class="tab-btn is-active" role="tab" data-tab="sunny">
+                  Sunny spots <span class="count-badge" id="sunny-count">0</span>
+                </button>
+                <button type="button" class="tab-btn" role="tab" data-tab="all">
+                  All checked <span class="count-badge" id="all-count">0</span>
+                </button>
+              </div>
+              <label class="drive-toggle" title="Show only places within driving or ferry range">
+                <input type="checkbox" id="driveable-only" />
+                <span>Driveable only</span>
+              </label>
+            </div>
+
+            <div class="list-scroll" id="locations-list" role="list">
+              <!-- Populated dynamically -->
+            </div>
+          </aside>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <p>
+          Live weather powered by
+          <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>.
+          Distances are straight-line from downtown Seattle; drive &amp; ferry times are estimates.
+        </p>
+        <p class="updated-meta" id="updated-meta">Waiting for first scan…</p>
+      </footer>
+    </div>
+
+    <script
+      src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"
+      integrity="sha256-20nQCchB9co0qIjJZRGuk2/Z9VM+kNiyxNV1lvTlZBo="
+      crossorigin=""
+    ></script>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
