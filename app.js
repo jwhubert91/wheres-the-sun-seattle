@@ -172,7 +172,7 @@ function renderCredit() {
   const old = Date.now() - state.forecast.checkedAt > FRESH_FOR_MS;
   els.credit.innerHTML = `Forecast from <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>, checked at ${checked}${
     old ? ' (couldn’t refresh just now)' : ''
-  }. Distances are straight lines from downtown Seattle and travel times are rough.`;
+  }. Distances are straight lines from downtown Seattle and travel times are estimated.`;
 }
 
 function renderError() {
