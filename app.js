@@ -222,7 +222,10 @@ const RAYS = Array.from({ length: 8 }, (_, n) => {
   return `M${p(12)}L${p(16.5)}`;
 }).join('');
 
-const at = (spot) => `style="--x:${spot.x.toFixed(1)};--y:${spot.y.toFixed(1)}"`;
+// Keep positions in the route's SVG units. CSS pixel translations can drift
+// relative to the coastline when Safari applies page zoom.
+const at = ({ x, y }) => `transform="translate(${x} ${y}) scale(1)"`;
+let markerScales = [];
 
 function renderMap(i, skies, winner) {
   const { places } = state.forecast;
@@ -264,6 +267,9 @@ function renderMap(i, skies, winner) {
   if (winner !== HOME) labels += beside(HOME, winner ? winner.x >= HOME.x : false);
   if (picked && picked !== winner && picked !== HOME) labels += beside(picked, picked.x > frame[0] + frame[2] / 2);
   els.labels.innerHTML = labels;
+  // Only the second transform changes during a zoom. Leave the anchor fixed.
+  markerScales = Array.from(els.map.querySelectorAll('.pool, .spot, .label'),
+    (node) => node.transform.baseVal.getItem(1));
 
   // What you tapped, spelled out in the corner of the map.
   els.picked.hidden = !picked;
@@ -297,10 +303,11 @@ function frameAround(winner) {
 function showFrame(frame) {
   state.frame = frame;
   els.map.setAttribute('viewBox', frame.map((n) => n.toFixed(2)).join(' '));
-  // --k is map units per screen pixel, so dots and labels keep their size at any zoom.
+  // Keep dots and labels the same size in screen pixels at any map zoom.
   const box = els.map.getBoundingClientRect();
   const pixelsPerUnit = Math.min(box.width / frame[2], box.height / frame[3]) || 1;
-  els.map.style.setProperty('--k', (1 / pixelsPerUnit).toFixed(4));
+  const scale = 1 / pixelsPerUnit;
+  for (const transform of markerScales) transform.setScale(scale, scale);
 }
 
 let glide = 0;

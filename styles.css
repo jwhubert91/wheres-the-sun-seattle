@@ -337,13 +337,6 @@ a {
   vector-effect: non-scaling-stroke;
 }
 
-/* Dots, pools of light and labels are drawn in screen pixels and pinned to map positions. */
-.pool,
-.spot,
-.label {
-  transform: translate(calc(var(--x) * 1px), calc(var(--y) * 1px)) scale(var(--k, 1));
-}
-
 .pool.breaks {
   opacity: 0.4;
 }
