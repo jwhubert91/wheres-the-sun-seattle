@@ -36,11 +36,19 @@
           <button class="go" id="retry" type="button" hidden>Try again</button>
         </section>
 
-        <div class="when" id="when" hidden>
-          <div class="track" id="track" aria-hidden="true"></div>
-          <input type="range" id="hour" min="0" max="1" step="1" value="0" aria-label="Time to check" />
-          <div class="ticks" id="ticks" aria-hidden="true"></div>
-        </div>
+        <section class="when" id="when" hidden>
+          <div class="when-head">
+            <p class="when-label">Showing <strong id="when-value">right now</strong></p>
+            <button class="when-reset" id="reset" type="button" hidden>Back to now</button>
+          </div>
+          <div class="hours" id="hours" role="radiogroup" aria-label="Hour to show"></div>
+          <p class="key">
+            Pick any hour to look ahead. Colors show Seattle’s own sky:
+            <span class="key-item"><span class="swatch sun"></span>sun</span>
+            <span class="key-item"><span class="swatch breaks"></span>sunbreaks</span>
+            <span class="key-item"><span class="swatch cloud"></span>cloud</span>
+          </p>
+        </section>
 
         <footer class="credit" id="credit">
           Forecast from <a href="https://open-meteo.com/" target="_blank" rel="noopener noreferrer">Open-Meteo</a>.

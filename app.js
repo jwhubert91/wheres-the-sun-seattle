@@ -16,9 +16,9 @@ const els = {
   go: $('go'),
   retry: $('retry'),
   when: $('when'),
-  track: $('track'),
-  hour: $('hour'),
-  ticks: $('ticks'),
+  whenValue: $('when-value'),
+  reset: $('reset'),
+  hours: $('hours'),
   credit: $('credit'),
   map: $('map'),
   light: $('light'),
@@ -32,6 +32,7 @@ const els = {
 const TIME_ZONE = 'America/Los_Angeles';
 const hourText = new Intl.DateTimeFormat('en-US', { hour: 'numeric', timeZone: TIME_ZONE });
 const dateText = new Intl.DateTimeFormat('en-CA', { timeZone: TIME_ZONE });
+const clockHour = new Intl.DateTimeFormat('en-US', { hour: 'numeric', hourCycle: 'h23', timeZone: TIME_ZONE });
 const clockText = new Intl.DateTimeFormat('en-US', { hour: 'numeric', minute: '2-digit' });
 
 // Every place with its position on the map. `index` matches the forecast rows.
@@ -50,7 +51,7 @@ const state = {
   forecast: null,
   nowIndex: 0, // the forecast hour we are in
   hours: [], // forecast hours on offer: daylight in Seattle, from now through tomorrow
-  position: 0, // where the slider sits in `hours`
+  position: 0, // which of `hours` is chosen
   picked: null, // id of a place tapped on the map
   wide: false, // zoomed out to the whole West
   frame: null, // the map's current viewBox
@@ -86,31 +87,58 @@ function when(i) {
   return `${isTomorrow(i) ? 'tomorrow' : 'today'} at ${hour}`;
 }
 
-function renderSlider() {
+const capital = (text) => text.charAt(0).toUpperCase() + text.slice(1);
+
+/**
+ * The hour picker: one block per daylight hour, grouped into today and tomorrow.
+ * Each block is a radio button, so arrow keys and screen readers work for free,
+ * and each is coloured by Seattle's own sky so you can see when home clears up.
+ */
+function renderHours() {
   const { hours } = state;
-  const last = hours.length - 1;
-  const seattle = state.forecast.places[0];
-  const colors = { sun: 'var(--sun)', breaks: 'var(--sun-pale)', cloud: 'var(--cloud)' };
-
-  els.hour.max = String(Math.max(1, last));
-  els.hour.value = String(state.position);
-  els.hour.disabled = last < 1;
-
-  // The track shows Seattle's own sky hour by hour, so you can see when home clears up.
-  const stops = hours.map((i, j) => {
-    const from = last ? Math.max(0, (j - 0.5) / last) : 0;
-    const to = last ? Math.min(1, (j + 0.5) / last) : 1;
-    return `${colors[skyAt(seattle, i)]} ${from * 100}% ${to * 100}%`;
-  });
-  els.track.style.background = `linear-gradient(to right, ${stops.join(', ')})`;
-
+  const { times, places } = state.forecast;
   const startsNow = hours[0] === state.nowIndex;
-  const firstTomorrow = hours.findIndex(isTomorrow);
-  const first = startsNow ? 'Now' : `${when(hours[0]).replace(' at', ',')}`;
-  let ticks = `<span style="--at:0">${first.charAt(0).toUpperCase()}${first.slice(1)}</span>`;
-  if (firstTomorrow > 0) ticks += `<span style="--at:${firstTomorrow / last}">Tomorrow</span>`;
-  els.ticks.innerHTML = ticks;
+  // Label every hour when there are few, every second, third or fourth as the day gets longer.
+  const every = hours.length <= 8 ? 1 : hours.length <= 14 ? 2 : hours.length <= 22 ? 3 : 4;
+
+  const days = [];
+  let lastLabelled = -Infinity;
+  hours.forEach((i, j) => {
+    const tomorrow = isTomorrow(i);
+    if (!days.length || days.at(-1).tomorrow !== tomorrow) {
+      days.push({ tomorrow, cells: [] });
+      lastLabelled = -Infinity; // each day starts its own run of labels
+    }
+    const clock = Number(clockHour.format(times[i] * 1000)); // 0 to 23, Seattle time
+    const isFirst = days.at(-1).cells.length === 0;
+    let tick = '';
+    if (isFirst || (clock % every === 0 && j - lastLabelled >= Math.min(every, 2))) {
+      tick = j === 0 && startsNow ? 'Now' : clock === 12 ? 'Noon' : hourText.format(times[i] * 1000);
+      lastLabelled = j;
+    }
+    days.at(-1).cells.push(
+      `<label class="hour"><input type="radio" name="hour" value="${j}" aria-label="${capital(when(i))}"${
+        j === state.position ? ' checked' : ''
+      } /><span class="cell ${skyAt(places[0], i)}"></span>${tick ? `<span class="tick">${tick}</span>` : ''}</label>`
+    );
+  });
+
+  els.hours.innerHTML = days
+    .map(
+      (day) =>
+        `<div class="day" style="--n:${day.cells.length}"><span class="day-name">${day.tomorrow ? 'Tomorrow' : 'Today'}</span><div class="cells">${day.cells.join('')}</div></div>`
+    )
+    .join('');
+  els.reset.textContent = startsNow ? 'Back to now' : 'Back to the start';
   els.when.hidden = false;
+}
+
+function choose(position) {
+  if (position === state.position || position >= state.hours.length) return;
+  state.position = position;
+  const input = els.hours.querySelector(`input[value="${position}"]`);
+  if (input) input.checked = true;
+  render();
 }
 
 /* ---------- The answer ---------- */
@@ -131,7 +159,7 @@ function renderAnswer(i, skies, winner) {
   if (!winner) {
     lead = `${sundown}Cloud everywhere ${time}.`;
     place = 'No sun';
-    detail = `None of the ${SPOTS.length - 1} places we check, from Vancouver to Phoenix, has clear sky. Drag the sun along the day to find the next break.`;
+    detail = `None of the ${SPOTS.length - 1} places we check, from Vancouver to Phoenix, has clear sky. Pick a later hour to find the next break.`;
   } else {
     const closest =
       skies[winner.index] === 'sun'
@@ -164,7 +192,8 @@ function renderAnswer(i, skies, winner) {
     els.go.href = directionsUrl(link);
     els.go.textContent = link.travel.byPlane ? 'Find flights' : 'Get directions';
   }
-  els.hour.setAttribute('aria-valuetext', time);
+  els.whenValue.textContent = time;
+  els.reset.hidden = state.position === 0;
 }
 
 function renderCredit() {
@@ -320,7 +349,7 @@ async function refresh() {
     state.loading = false;
   }
   findHours();
-  renderSlider();
+  renderHours();
   renderCredit();
   render();
 }
@@ -337,9 +366,28 @@ $('land-clip').setAttribute('d', LAND_PATH);
 $('borders').setAttribute('d', BORDER_PATH);
 showFrame(AROUND_HOME);
 
-els.hour.addEventListener('input', () => {
-  state.position = Number(els.hour.value);
-  render();
+// Tap an hour, use the arrow keys, or press and drag along the row to scrub through the day.
+els.hours.addEventListener('change', (event) => choose(Number(event.target.value)));
+const scrub = (event) => {
+  let nearest = null;
+  let distance = Infinity;
+  for (const input of els.hours.querySelectorAll('input')) {
+    const box = input.parentElement.getBoundingClientRect();
+    const away = Math.abs(event.clientX - (box.left + box.width / 2));
+    if (away < distance) [nearest, distance] = [input, away];
+  }
+  if (nearest) choose(Number(nearest.value));
+};
+els.hours.addEventListener('pointerdown', (event) => {
+  els.hours.setPointerCapture(event.pointerId);
+  scrub(event);
+});
+els.hours.addEventListener('pointermove', (event) => {
+  if (els.hours.hasPointerCapture(event.pointerId)) scrub(event);
+});
+els.reset.addEventListener('click', () => {
+  choose(0);
+  els.hours.querySelector('input:checked')?.focus();
 });
 els.zoom.addEventListener('click', () => {
   state.wide = !state.wide;
